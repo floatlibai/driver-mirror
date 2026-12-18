@@ -36,6 +36,20 @@ def main():
         torch.npu.synchronize()
         assert (a.cpu()==i*20+3).all()
         print("PROBE collective",rank,pid,i,hex(ptr),float(a[0].cpu()),flush=True)
+    if os.getenv("MEM_DIAG"):
+        class M(c.Structure):
+            _fields_=[(n,c.c_size_t) for n in "arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks keepcost".split()]
+        libc=c.CDLL(None)
+        libc.mallinfo2.restype=M
+        def memory(i):
+            def rss():
+                return int(Path('/proc/self/status').read_text().split('VmRSS:')[1].split()[0])
+            x=rss()
+            libc.malloc_trim(0)
+            m=libc.mallinfo2()
+            print("MEM",i,x,rss(),m.uordblks//1024,m.hblkhd//1024,m.arena//1024,len(os.listdir('/proc/self/task')),flush=True)
+            if i in (0,1,5,10,20,rounds):
+                (root/f"maps-{i}-{rank}").write_text(Path('/proc/self/smaps').read_text())
     graph=None
     collective(0)
     if os.getenv('GRAPH'):
@@ -53,6 +67,7 @@ def main():
             print('PROBE replay',rank,i,hex(a.data_ptr()),flush=True)
             a.fill_(i*20+3)
         replay(0)
+    if os.getenv("MEM_DIAG"):memory(0)
     for i in range(1,rounds+1):
         torch.npu.synchronize()
         barrier(f'active{i}')
@@ -80,7 +95,10 @@ def main():
         print('PROBE asleep',i,size.value,flush=True)
         barrier(f'sleep{i}')
         print('PROBE detached', i, time.time(), time.monotonic()-start, flush=True)
-        time.sleep(4)
+        dwell=float(os.getenv("PAIR_SLEEP","4"))
+        if os.getenv('LONG_SAMPLE') and i in (1,rounds//2,rounds):
+            dwell=max(dwell,10.75)
+        time.sleep(dwell)
         start=time.monotonic()
         check(acl.aclrtSnapShotProcessRestore,pid,c.byref(flags))
         check(acl.aclrtSnapShotProcessUnlock,pid,None)
@@ -101,6 +119,7 @@ def main():
             replay(i)
         if first:
             collective(i)
+        if os.getenv("MEM_DIAG"):memory(i)
     barrier('done')
     dist.destroy_process_group()
     print('PROBE done',rank,flush=True)

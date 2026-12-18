@@ -39,3 +39,29 @@ Build scripts use isolated scratch trees and the two upstream dependency manifes
 One device per process. Quiesce all submitters, including communication. All participants must detach their transports before any process releases memory. Acquire the process lock and back up with INCLUDE_OPTIONAL. Optional sorted, non-overlapping byte intervals exclude only private VMM bytes the caller promises to replace after restoration. Keep the original logical allocation metadata, backup and process alive. Detach closes physical resources, then wait for independent HBM and process accounting before lending the card. After borrowers exit, restore the full image, unlock and collectively reconnect transport state. Missing weight bytes require a separate application update before inference. Invalid ordering must fail. If a destructive phase fails, isolate and replace the entire group. There is no atomic rollback after a partial close.
 
 The monitor is a single-card smoke test. Pair logs include graph replays, all-reduce data checks, process IDs and address values. The monitor and pair timing boundaries differ from an HTTP service. The pair test does not implement an external training handoff. No general support for shared VMM, third-party registrations, arbitrary IPC, multiple devices per process or a migrating process is claimed. The ABI adapter requires separate qualification of fault handling and RAS event filters before any production use.
+
+### Legacy fault path and handoff
+
+The 26.2.rc1 ioctl accepts only source and timeout for the current-event subscription. The adapter uses the HAL visibility list and checks the subscription device, event ID, minimum severity, node and bare host TGID before converting a delivered event to a local device index. Mismatches consume the existing timeout budget. Lookup failures remain errors. The predicate fixture can be compiled independently.
+
+```bash
+cc -std=c11 -Wall -Wextra -Werror probes/test-fault.c -o test-fault
+./test-fault
+```
+
+For the experimental SnapshotWorker, assign an empty mode-0700 directory and start the observer with the stock libraries before selecting the staged libraries. The launcher must exec vllm in the same PID after the observer has written ok. Pass the absolute path as rl_config.snapshot_directory. Set CARDS to the comma-separated physical card IDs and WIDTH to the number of worker processes for the whole launch. The example below prepares a single-card launch. Only use a local, private dev API. With this worker always restore weights before KV. Level 2 also requires a successful parameter update between those calls.
+
+```bash
+run=$(mktemp -d)
+CARDS=1 WIDTH=1 python3 gate.py "$run" "$$" >"$run/observer.log" 2>&1 &
+observer=$!
+for i in {1..200}; do
+    test -e "$run/ok" && break
+    kill -0 "$observer" || exit 1
+    sleep .1
+done
+test -e "$run/ok" || exit 1
+# In the same shell, exec the local service using the dedicated run directory.
+```
+
+The observer polls DCMI and requires two consecutive readings without device processes and no more than 10 MiB positive HBM delta per physical card. Borrowing and return are caller-controlled. Check free HBM and process state again before wake. This observer expects two 64 GiB dies per physical card and rejects a noisy or occupied baseline.
