@@ -127,6 +127,60 @@ drvError_t halDeviceOpen(uint32_t devid, halDevOpenIn *in, halDevOpenOut *out)
     return DRV_ERROR_NONE;
 }
 
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+/* Same-process detach consumes the physical handles now. CRIU's host-only
+ * reset must not discard live manager descriptors in this address space. */
+extern drvError_t drvSvmSnapshotSize(uint32_t devid, uint64_t *bytes);
+extern drvError_t halSvmSnapshotDetach(uint32_t devid, uint64_t expected_bytes);
+static bool g_local_detached[ASCEND_DEV_MAX_NUM];
+/* Protected by drv_proc_res_mutex. Only a complete image can back a live detach. */
+static bool g_allow_detach;
+static bool g_restore_pending;
+static bool g_detach_failed;
+
+DLLEXPORT drvError_t halProcessResDetach(uint32_t devid, uint64_t *bytes);
+drvError_t halProcessResDetach(uint32_t devid, uint64_t *bytes)
+{
+    drvError_t ret = DRV_ERROR_OPER_NOT_PERMITTED;
+    halDevCloseIn in = {0};
+    in.close_type = DEV_CLOSE_HOST_DEVICE;
+    if (devid >= ASCEND_DEV_MAX_NUM || bytes == NULL) {
+        return DRV_ERROR_INVALID_VALUE;
+    }
+    (void)pthread_mutex_lock(&drv_proc_res_mutex);
+    (void)pthread_mutex_lock(&drv_open_dev_mutex);
+    if (!proc_res_had_backup || !g_allow_detach || !g_drv_open_close_array[devid] || g_local_detached[devid]) {
+        goto out;
+    }
+    ret = drvSvmSnapshotSize(devid, bytes);
+    if (ret != DRV_ERROR_NONE) {
+        goto out;
+    }
+    g_allow_detach = false;
+    g_detach_failed = true;
+    ret = queue_device_close(devid, &in);
+    if (ret == DRV_ERROR_NONE) {
+        ret = drvDeviceCloseInner(devid, &in);
+    }
+    if (ret == DRV_ERROR_NONE) {
+        ret = halSvmSnapshotDetach(devid, *bytes);
+    }
+    if (ret == DRV_ERROR_NONE) {
+        ret = esched_device_close(devid, &in);
+    }
+    if (ret == DRV_ERROR_NONE) {
+        g_local_detached[devid] = true;
+        g_detach_failed = false;
+        g_restore_pending = true;
+        g_drv_open_close_array[devid] = false;
+    }
+out:
+    (void)pthread_mutex_unlock(&drv_open_dev_mutex);
+    (void)pthread_mutex_unlock(&drv_proc_res_mutex);
+    return ret;
+}
+#endif
+
 drvError_t halDeviceClose(uint32_t devid, halDevCloseIn *in)
 {
     int ret;
@@ -145,6 +199,15 @@ drvError_t halDeviceClose(uint32_t devid, halDevCloseIn *in)
     }
 
     (void)pthread_mutex_lock(&drv_open_dev_mutex);
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+    if (g_local_detached[devid] && !g_drv_open_close_array[devid] &&
+        in != NULL && in->close_type == DEV_CLOSE_HOST_USER) {
+        /* ReOpen consumes the pending local detach exactly once. */
+        g_local_detached[devid] = false;
+        (void)pthread_mutex_unlock(&drv_open_dev_mutex);
+        return DRV_ERROR_NONE;
+    }
+#endif
     if (g_drv_open_close_array[devid] == false) {
         (void)pthread_mutex_unlock(&drv_open_dev_mutex);
         DRV_COMM_ERR("Device is not open. (devid=%u)\n", devid);
@@ -182,6 +245,13 @@ drvError_t halProcessResBackup(halProcResBackupInfo *info)
     }
 
     (void)pthread_mutex_lock(&drv_proc_res_mutex);
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+    if (g_restore_pending || g_detach_failed) {
+        (void)pthread_mutex_unlock(&drv_proc_res_mutex);
+        return DRV_ERROR_OPER_NOT_PERMITTED;
+    }
+    g_allow_detach = false;
+#endif
     if (proc_res_had_backup == true) {
         DRV_COMM_EVENT("Process resource backup again.\n");
     }
@@ -201,6 +271,9 @@ drvError_t halProcessResBackup(halProcResBackupInfo *info)
         }
     }
     proc_res_had_backup = true;
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+    g_allow_detach = ((info->reserve[0] & HAL_PROC_RES_BACKUP_INCLUDE_OPTIONAL) != 0);
+#endif
     DRV_COMM_EVENT("Process resource backup end.\n");
     (void)pthread_mutex_unlock(&drv_proc_res_mutex);
 
@@ -222,6 +295,13 @@ drvError_t halProcessResRestore(halProcResRestoreInfo *info)
     }
 
     (void)pthread_mutex_lock(&drv_proc_res_mutex);
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+    if (g_detach_failed || (g_restore_pending && (info->reserve[0] & HAL_PROC_RES_RESTORE_INCLUDE_OPTIONAL) == 0)) {
+        (void)pthread_mutex_unlock(&drv_proc_res_mutex);
+        return DRV_ERROR_OPER_NOT_PERMITTED;
+    }
+    g_allow_detach = false;
+#endif
     if (proc_res_had_backup == false) {
         (void)pthread_mutex_unlock(&drv_proc_res_mutex);
         DRV_COMM_ERR("Process resource not backup or had restore.\n");
@@ -244,6 +324,9 @@ drvError_t halProcessResRestore(halProcResRestoreInfo *info)
     }
 
     proc_res_had_backup = false;
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+    g_restore_pending = false;
+#endif
     DRV_COMM_EVENT("Process resource restore end.\n");
     (void)pthread_mutex_unlock(&drv_proc_res_mutex);
 

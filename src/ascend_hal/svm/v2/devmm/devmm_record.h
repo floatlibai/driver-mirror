@@ -59,5 +59,9 @@ void devmm_record_recycle(uint32_t devid);
 void devmm_record_restore_func_register(enum devmm_record_feature_type type,
                                         int (*restore)(uint64_t, uint64_t, uint32_t, void *));
 int devmm_record_restore(void);
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+typedef drvError_t (*devmm_snapshot_visit_fn)(uint64_t va, uint32_t devid, const void *data, uint64_t len);
+drvError_t devmm_visit_vmm_maps(devmm_snapshot_visit_fn visit);
+#endif
 
 #endif
