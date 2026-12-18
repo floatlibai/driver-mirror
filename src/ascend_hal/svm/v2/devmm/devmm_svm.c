@@ -3859,6 +3859,85 @@ drvError_t drvMemDeviceCloseUserRes(uint32_t devid, halDevCloseIn *in)
     return DRV_ERROR_NONE;
 }
 
+/* Single-device, quiesced SVM only. The caller owns the TSD session.
+ * Explicit opt-in while developing the in-process protocol. */
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+static drvError_t devmm_check_snapshot_locked(uint32_t devid, uint64_t *bytes)
+{
+    struct devmm_virt_heap_mgmt *mgmt = (struct devmm_virt_heap_mgmt *)devmm_virt_get_heap_mgmt();
+    struct devmm_snapshot_mem_node *node;
+    uint32_t i;
+
+    if (mgmt == NULL || !mgmt->is_dev_inited[devid] || g_pro_snapshot_state || g_snapshot_host_copy == NULL) {
+        return DRV_ERROR_OPER_NOT_PERMITTED;
+    }
+    for (i = 0; i < SVM_MAX_AGENT_NUM; ++i) {
+        if (i != devid && mgmt->is_dev_inited[i]) {
+            return DRV_ERROR_OPER_NOT_PERMITTED;
+        }
+    }
+    /* devmm_snapshot_mem_backup already checked this sum against SIZE_MAX. */
+    *bytes = 0;
+    for (node = g_snapshot_mem_head; node != NULL; node = node->next) {
+        *bytes += node->size;
+    }
+    return (*bytes == 0) ? DRV_ERROR_OPER_NOT_PERMITTED : DRV_ERROR_NONE;
+}
+
+drvError_t drvSvmSnapshotSize(uint32_t devid, uint64_t *bytes);
+drvError_t drvSvmSnapshotSize(uint32_t devid, uint64_t *bytes)
+{
+    drvError_t ret;
+
+    if (devid >= SVM_MAX_AGENT_NUM || devmm_is_split_mode() || bytes == NULL) {
+        return DRV_ERROR_INVALID_VALUE;
+    }
+    devmm_occupy_pipeline();
+    ret = devmm_check_snapshot_locked(devid, bytes);
+    devmm_release_pipeline();
+    return ret;
+}
+
+DLLEXPORT drvError_t halSvmSnapshotDetach(uint32_t devid, uint64_t expected_bytes);
+drvError_t halSvmSnapshotDetach(uint32_t devid, uint64_t expected_bytes)
+{
+    struct devmm_ioctl_arg arg = {0};
+    drvError_t ret;
+    uint64_t bytes = 0;
+
+    if (devid >= SVM_MAX_AGENT_NUM || expected_bytes == 0 || devmm_is_split_mode()) {
+        return DRV_ERROR_INVALID_VALUE;
+    }
+
+    devmm_occupy_pipeline();
+    ret = devmm_check_snapshot_locked(devid, &bytes);
+    if (ret != DRV_ERROR_NONE) {
+        goto out;
+    }
+    if (bytes != expected_bytes) {
+        ret = DRV_ERROR_INVALID_VALUE;
+        goto out;
+    }
+    ret = (drvError_t)devmm_prepare_close_device(devid);
+    if (ret != DRV_ERROR_NONE) {
+        goto out;
+    }
+    arg.head.devid = devid;
+    ret = devmm_svm_ioctl(g_devmm_mem_dev, DEVMM_SVM_CLOSE_DEVICE, &arg);
+    if (ret != DRV_ERROR_NONE) {
+        goto out;
+    }
+    /* Keep allocation trees alive for devmm_virt_restore_heap_mgmt. */
+    svm_da_del_dev(devid);
+    devmm_svm_unmap();
+    devmm_svm_close(DAVINCI_SVM_SUB_MODULE_NAME);
+    ret = drvMemDeviceCloseUserRes(devid, NULL);
+out:
+    devmm_release_pipeline();
+    return ret;
+}
+#endif
+
 static void devmm_snapshot_mem_reset(void)
 {
     struct devmm_snapshot_mem_node *node = g_snapshot_mem_head;
@@ -3965,6 +4044,10 @@ static drvError_t devmm_snapshot_mem_restore(bool include_optional)
     return DRV_ERROR_NONE;
 }
 
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+static drvError_t devmm_snapshot_vmm_map(uint64_t va, uint32_t devid, const void *data, uint64_t len);
+#endif
+
 drvError_t drvMemProcResBackup(halProcResBackupInfo *info)
 {
     drvError_t ret;
@@ -3978,6 +4061,11 @@ drvError_t drvMemProcResBackup(halProcResBackupInfo *info)
     devmm_occupy_pipeline();
     devmm_snapshot_mem_reset();
     ret = devmm_snapshot_collect_memory(include_optional, devmm_snapshot_mem_add, NULL);
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+    if (ret == DRV_ERROR_NONE && include_optional) {
+        ret = devmm_visit_vmm_maps(devmm_snapshot_vmm_map);
+    }
+#endif
     if (ret == DRV_ERROR_NONE) {
         ret = devmm_snapshot_mem_backup();
     }
@@ -5013,6 +5101,14 @@ static DVresult devmm_set_advise(uint32_t devid, uint64_t flag, uint64_t size, D
     }
 
     devmm_set_module_id_to_advise(devmm_get_module_id_by_flag(flag), advise);
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+    /* The legacy runtime leaves ordinary application allocations untagged.
+     * Preserve private device data only for INCLUDE_OPTIONAL backups. */
+    if (virt_mem_type == MEM_DEV_VAL && !devmm_is_host_advise(devid, virt_mem_type) &&
+        (flag & (MEM_SNAPSHOT_REQUIRED | MEM_SNAPSHOT_OPTIONAL)) == 0) {
+        flag |= MEM_SNAPSHOT_OPTIONAL;
+    }
+#endif
     if ((flag & MEM_SNAPSHOT_REQUIRED) != 0) {
         *advise |= DV_ADVISE_SNAPSHOT_REQUIRED;
     } else if ((flag & MEM_SNAPSHOT_OPTIONAL) != 0) {
@@ -6512,6 +6608,27 @@ static bool devmm_vmm_map_flag_is_owner_no_access(uint64_t vmm_map_flag)
 {
     return (vmm_map_flag & DEVMM_VMM_MAP_FLAG_OWNER_NO_ACCESS) != 0;
 }
+
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+static drvError_t devmm_snapshot_vmm_map(uint64_t va, uint32_t devid, const void *data, uint64_t len)
+{
+    const struct devmm_record_vmm_map_data *map = data;
+    const drv_mem_handle_t *handle;
+
+    if (map == NULL || len != sizeof(*map) || map->handle == NULL) {
+        return DRV_ERROR_INVALID_HANDLE;
+    }
+    handle = map->handle;
+    if (devmm_is_mem_host_side(handle->side)) {
+        return DRV_ERROR_NONE;
+    }
+    if (handle->devid != devid || !handle->support_restore || handle->is_share ||
+        devmm_vmm_map_flag_is_owner_no_access(map->vmm_map_flag)) {
+        return DRV_ERROR_NOT_SUPPORT;
+    }
+    return devmm_snapshot_mem_add(va, map->size, false, NULL);
+}
+#endif
 
 static drvError_t devmm_mem_map(void *ptr, size_t size, size_t offset, drv_mem_handle_t *handle, uint64_t flag,
                                 uint64_t vmm_map_flag)

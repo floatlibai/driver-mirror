@@ -430,6 +430,41 @@ void devmm_record_restore_func_register(enum devmm_record_feature_type type,
     }
 }
 
+#ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+/* Only collect descriptors under the tree lock. Copy after all locks are
+ * released. Device submission and allocator activity must be quiesced. */
+drvError_t devmm_visit_vmm_maps(devmm_snapshot_visit_fn visit)
+{
+    struct rbtree_node *cur = NULL;
+    struct rbtree_node *tmp = NULL;
+    uint32_t devid;
+
+    for (devid = 0; devid < DEVMM_RECORD_TOTAL_DEVICE_NUM; ++devid) {
+        struct devmm_record_mng *mng = &record_mng[DEVMM_FEATURE_VMM_MAP][devid];
+        drvError_t ret = DRV_ERROR_NONE;
+
+        (void)pthread_mutex_lock(&mng->mutex);
+        rbtree_node_for_each_prev_safe(cur, tmp, &mng->key1_tree)
+        {
+            struct devmm_record_node *node = devmm_get_record_node_from_rb_node(cur);
+            if (node == NULL || node->status != DEVMM_NODE_INITED) {
+                ret = DRV_ERROR_BUSY;
+                break;
+            }
+            ret = visit(node->key1, node->devid, node->data, node->data_len);
+            if (ret != DRV_ERROR_NONE) {
+                break;
+            }
+        }
+        (void)pthread_mutex_unlock(&mng->mutex);
+        if (ret != DRV_ERROR_NONE) {
+            return ret;
+        }
+    }
+    return DRV_ERROR_NONE;
+}
+#endif
+
 int devmm_record_restore(void)
 {
     enum devmm_record_feature_type type;
