@@ -13,3 +13,8 @@ if (${PRODUCT} STREQUAL ascend910B)
 elseif(${PRODUCT} STREQUAL ascend950)
     add_subdirectory(v3)
 endif()
+
+option(ASCEND_BUILD_CHECKPOINT "Build experimental process checkpoint companion for an installed HAL" OFF)
+if(ASCEND_BUILD_CHECKPOINT)
+    add_subdirectory(checkpoint)
+endif()
