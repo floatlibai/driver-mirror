@@ -1,37 +1,77 @@
-import json, statistics, os, time, sys
+"""External DCMI observer. The scheduler still owns exclusivity and borrower fencing."""
+import json
+import os
 from pathlib import Path
-from measure import sample
+import statistics
+import sys
+import time
 
-root = Path(sys.argv[1])
-out = (root / 'gate.jsonl').open('x',buffering=1)
-def read(label):
-    row = sample(label)
-    print(json.dumps(row),file=out)
-    return row
-idle = []
-for _ in range(6):
-    r = read('idle')
-    assert not any(r['procs']) and max(r['hbm']) < 3300
-    idle.append(r['hbm'])
-    time.sleep(.15)
-assert all(max(v)-min(v)<=4 for v in zip(*idle))
-base = [statistics.median(v) for v in zip(*idle)]
-(root/'baseline.json').write_text(json.dumps(base))
-(root/'ok').touch()
-if len(sys.argv)==2:sys.exit()
-seq = 1
-while (Path('/proc') / sys.argv[2]).exists():
-    if not all((root / f'closed-{seq}-{r}').exists() for r in range(int(os.getenv('WIDTH','1')))):
-        time.sleep(.02)
-        continue
+
+def wait_idle(read, base, label, timeout=20):
     consecutive = 0
-    start = time.monotonic()
+    deadline = time.monotonic() + timeout
     while consecutive < 2:
-        r = read('close'+str(seq))
-        deltas = [max(0,x-b) for x,b in zip(r['hbm'],base)]
-        used = max(sum(deltas[j:j+2]) for j in range(0,len(deltas),2))
-        consecutive = consecutive+1 if used<=10 and not any(r['procs']) else 0
-        if time.monotonic()-start>20: raise TimeoutError(r)
-        if consecutive < 2: time.sleep(.075)
-    (root / f'ready-{seq}').touch()
-    seq += 1
+        row = read(label)
+        if len(row['hbm']) != len(base) or len(row['procs']) != len(base):
+            raise RuntimeError("incomplete card accounting")
+        deltas = [max(0, x-b) for x, b in zip(row['hbm'], base)]
+        used = max(sum(deltas[j:j+2]) for j in range(0, len(deltas), 2))
+        consecutive = consecutive + 1 if used <= 10 and not any(row['procs']) else 0
+        if time.monotonic() >= deadline:
+            raise TimeoutError(row)
+        if consecutive < 2:
+            time.sleep(.075)
+
+
+def observe(root, parent, width):
+    from measure import sample
+
+    with (root / 'gate.jsonl').open('x', buffering=1) as out:
+        def read(label):
+            row = sample(label)
+            print(json.dumps(row), file=out)
+            return row
+
+        idle = []
+        for _ in range(6):
+            row = read('idle')
+            if (width <= 0 or not row['hbm'] or len(row['hbm']) % 2 or any(row['procs'])
+                    or max(row['hbm']) >= 3300 or len(row['hbm']) != len(row['procs'])
+                    or (idle and len(row['hbm']) != len(idle[0]))):
+                raise RuntimeError("invalid or occupied physical card")
+            idle.append(row['hbm'])
+            time.sleep(.15)
+        if any(max(v)-min(v) > 4 for v in zip(*idle)):
+            raise RuntimeError("noisy baseline")
+        base = [statistics.median(v) for v in zip(*idle)]
+        (root/'baseline.json').write_text(json.dumps(base))
+        (root/'recheck-v1').touch(exist_ok=False)
+        (root/'ok').touch(exist_ok=False)
+        if not parent:
+            return
+        seq = 1
+        while True:
+            for phase, label, signal in [('closed', 'close', 'ready'), ('recall', 'recall', 'returned')]:
+                # Older benchmark adapters have no participant files.
+                if phase == 'recall' and not (root/'participant-0').exists():
+                    continue
+                markers = [root/f'{phase}-{seq}-{rank}' for rank in range(width)]
+                while not all(p.is_file() for p in markers):
+                    if (root/'failed').exists() or not parent.exists():
+                        return
+                    time.sleep(.02)
+                wait_idle(read, base, label+str(seq))
+                (root/f'{signal}-{seq}').touch(exist_ok=False)
+            seq += 1
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError("requires Python assertions")
+    root = Path(sys.argv[1])
+    parent = Path('/proc')/str(int(sys.argv[2])) if len(sys.argv) > 2 else None
+    try:
+        observe(root, parent, int(os.getenv('WIDTH', '1')))
+    except Exception:
+        (root/'failed').touch()
+        raise

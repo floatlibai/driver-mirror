@@ -52,17 +52,28 @@ def main():
                 (root/f"maps-{i}-{rank}").write_text(Path('/proc/self/smaps').read_text())
     graph=None
     collective(0)
+    if os.getenv('GATHER'):
+        gather=torch.empty_like(a.repeat(2))
+        dist.all_gather_into_tensor(gather,a,group=pg)
+        torch.npu.synchronize()
     if os.getenv('GRAPH'):
         graph=torch.npu.NPUGraph()
         stream=torch.npu.Stream()
         torch.npu.synchronize()
         with torch.npu.graph(graph,stream=stream):
+            if os.getenv('GATHER'):
+                dist.all_gather_into_tensor(gather,a,group=pg)
             dist.all_reduce(a,group=pg)
         def replay(i):
             a.fill_(i*100+rank+1)
             torch.npu.synchronize()
             graph.replay()
             torch.npu.synchronize()
+            if os.getenv('GATHER'):
+                for k,chunk in enumerate(gather.cpu().chunk(2)):
+                    print("PROBE chunk",rank,i,k,chunk[:4],chunk.min(),chunk.max(),flush=True)
+                    assert (chunk==i*100+k+1).all()
+                print('PROBE gathered',rank,i,hex(gather.data_ptr()),flush=True)
             assert (a.cpu()==i*200+3).all()
             print('PROBE replay',rank,i,hex(a.data_ptr()),flush=True)
             a.fill_(i*20+3)

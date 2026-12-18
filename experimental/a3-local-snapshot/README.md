@@ -6,7 +6,7 @@ This directory is for an isolated development machine. It contains a version-spe
 
 Use x86_64, Ascend910_9382, HAL 7.35.23, CANN 9.3.0.P253, the matching host driver tree mounted read-only, two exclusively assigned dies of physical card 1 mapped as logical devices 0 and 1, and a private writable directory in the vllm-ascend nightly-ci-main-a3 container. Check the card, host RAM and absence of any other jobs first. Disable core files and protect results as they can contain device addresses and rendezvous data. Never publish the root-* files.
 
-Export three source trees into a fresh directory (avoid symlinks or a build within a checkout). Use git archive for this driver branch as ascend-driver, floatlibai/runtime-mirror feat/a3-native-snapshot as ascend-runtime and floatlibai/hcomm feat/a3-native-snapshot as ascend-hcomm. Tested source revisions f067aee, 308f7a0 and 529010e respectively. Start from the common parent.
+Export three source trees into a fresh directory (avoid symlinks or a build within a checkout). Use git archive for this driver branch as ascend-driver, floatlibai/runtime-mirror feat/a3-native-snapshot as ascend-runtime and floatlibai/hcomm feat/a3-native-snapshot as ascend-hcomm. Use the commits linked in the service section below. Start from the common parent.
 
 ```bash
 set -euo pipefail
@@ -65,3 +65,68 @@ test -e "$run/ok" || exit 1
 ```
 
 The observer polls DCMI and requires two consecutive readings without device processes and no more than 10 MiB positive HBM delta per physical card. Borrowing and return are caller-controlled. Check free HBM and process state again before wake. This observer expects two 64 GiB dies per physical card and rejects a noisy or occupied baseline.
+
+## Service validation
+
+Use isolated test containers only. The image used here is
+`swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend@sha256:df24f5dff49857f9526bbc63fe48bbdbf17211c1d868fdcf7416645887656769`.
+It has torch_npu 2.13.0.post1, vLLM 62d4bc3c7e and vLLM-Ascend 2bd343b55. The driver and firmware on the host stay unchanged. Source trees are [Driver](https://github.com/floatlibai/driver-mirror/pull/2), [Runtime](https://github.com/floatlibai/runtime-mirror/pull/1), [HCOMM](https://github.com/floatlibai/hcomm/pull/1), and [SnapshotWorker](https://github.com/floatlibai/vllm-ascend/pull/1). Use the matching observer in this directory with the worker. Never run a development API on a shared network. The verification extension can modify a live parameter and must be removed outside this test.
+
+The ACL test overwrites a 64 MiB allocation after backup to check actual restoration of content. The probes below assume the same card 1 assignment as the build. Use separate fresh output names.
+
+```bash
+libs=$PWD/local-runtime/x86_64-linux/lib64
+g++ -std=c++17 -O2 -I"$ASCEND_HOME_PATH/include" -I"$ASCEND_HOME_PATH/include/driver" \
+  probes/acl-runtime.cc -L"$libs" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lascend_hal -lruntime -o acl-runtime
+LD_LIBRARY_PATH="$libs:$LD_LIBRARY_PATH" timeout -k 4 60 ./acl-runtime
+PYTHONPATH=. python3 probes/test_gate.py
+PYTHONPATH=$PWD NATIVE_RT=1 GRAPH=1 GRAPH_FIRST=1 HCOMM_SLOTS=1 HCCL_OP_EXPANSION_MODE=AIV \
+  HCCL_DETERMINISTIC=true BF16=1 ELEMENTS=4096 GATHER=1 LD_LIBRARY_PATH="$PWD/local-comm:$LD_LIBRARY_PATH" \
+  python3 run-pair.py "$libs" gather 2
+PYTHONPATH=$PWD NATIVE_RT=1 GRAPH=1 GRAPH_FIRST=1 HCOMM_SLOTS=1 HCCL_OP_EXPANSION_MODE=AIV \
+  PAIR_SLEEP=1 LONG_SAMPLE=1 LD_LIBRARY_PATH="$PWD/local-comm:$LD_LIBRARY_PATH" \
+  python3 run-pair.py "$libs" stress 100 >stress.log
+python3 report_pair.py results/stress 100 --short
+```
+
+Copy this kit, local-runtime and local-comm to a fresh private working directory on the target. Prepare an overlay by copying the package from the matching image, preserving its binary extensions. Export the vLLM-Ascend PR contents to the directory denoted by ASCEND_PR. Use stock library paths in the shell. Both the service and the client must run inside the same private PID namespace, from the same working directory.
+
+```bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+cp -a /vllm-workspace/vllm-ascend/vllm_ascend .
+cp "$ASCEND_PR/vllm_ascend/ascend_config.py" vllm_ascend/
+cp "$ASCEND_PR/vllm_ascend/worker/snapshot_worker.py" vllm_ascend/worker/
+```
+
+For each row below start one service in a separate terminal with `MODEL_DIR=/absolute/model/path bash serve-service.sh NAME MODE`. Inspect results/NAME/server.log and wait for a successful GET on http://127.0.0.1:38612/health before running the client. Keep the same device mapping for both commands. Do not override the default queue or ACLNN cache settings. Set unlimited memlock. Provide the manager, SVM and HDC nodes, the driver's read-only mount and npu-smi. For distributed runs use an isolated host with the correct HCCN configuration and sufficient host RAM for both checkpoint data and page cache.
+
+| NAME | MODE | Physical die IDs | Model | Client |
+|---|---|---|---|---|
+| rl | dense | 2,3 | Private writable Qwen-RL copy | `CARDS=1 WIDTH=1 python3 verify_rl.py rl` |
+| dense | dense | 2,3 | Qwen3-0.6B BF16 | `CARDS=1 WIDTH=1 python3 verify_dense.py dense 100` |
+| tp | tp | 4–7 | DeepSeek-V4-Flash W4A8 | `CARDS=2,3 WIDTH=4 MODEL=dsv4 python3 verify_dense.py tp 1` |
+| mtp | mtp | 4–7 | Same weights, one draft token | `CARDS=2,3 WIDTH=4 MODEL=dsv4 LOAN_WIDTH=4 python3 verify_dense.py mtp 1` |
+| dp | dp | 0–7 | Same weights, DP2 × TP4, EP8 | `CARDS=0,1,2,3 WIDTH=8 MODEL=dsv4 python3 verify_dense.py dp 2` |
+
+For RL keep the original Qwen3-0.6B in the current directory. Make a separate writable copy with `cp -rL Qwen3-0.6B Qwen-RL` in an empty destination. The verifier changes one byte in a copied BF16 tensor, installs the new file by rename and restores the original contents in round 4. Only use that copy for this run. The dense test launches a memory borrower in round 4. The MTP test launches four concurrent training probes. These probes fill nearly all free HBM, so require exclusive access. The driver does not reserve the device against unrelated jobs.
+
+For DP only, on this disposable overlay, before launch use `bash link-runtime.sh local-runtime`. It verifies that absolute and normal dlopen resolve to a single Runtime. A bound or shared toolkit is unsupported. After terminating the service and confirming all four cards are idle use `bash link-runtime.sh rollback` in the same directory, before discarding the staged files. Stop on the first failure, archive private logs and replace the whole group. After a clean stop, verify process tables and HBM again. No driver reload or host reboot is part of this procedure.
+
+Use `python3 report_service.py results/NAME` for full Level 1 checks, `python3 report_rl.py results/rl` for the staged update, and `python3 report_borrow.py results/mtp` for the loan audit. After the one-cycle TP check, while the same service is active, the fixed 24-token comparison uses `CARDS=2,3 WIDTH=4 MODEL=dsv4 python3 compare_tp.py tp 10 1`. The measured intervals exclude the ten-second wait, hashing and inference. A new service requires a fresh name.
+
+The observer records physical handoff and, with the new worker, runs a second two-sample check after all workers request recall. Occupancy resets the consecutive count. A timeout or observer failure leaves the worker group unavailable. The scheduler must drain all requests, close borrower admission, and wait for borrowers to exit before wake. These checks are observations and cannot provide an exclusive lease.
+
+For the historical full-image comparison use `python3 summarize.py four.csv`. Labels native, rebuild, driver and snapshot represent stock sleep, process recreation, cooperative checkpoint and the first experimental full-image implementation. Each arm has 10 cycles on the same physical cards. The old arms use npu-smi and the third idle sample. The experimental arms use DCMI and six-sample idle medians. Each physical-card statistic pools 20 samples. P95 uses nearest rank. The full-image implementation retained KV. Two extra verification RPCs after its ten successful cycles returned HTTP 500 due to an invalid verification action and a subsequent error response. The script now uses the supported baseline action.
+
+After the four successful RL rounds, the following optional commands reuse that exact service. Run them only on the exclusive card. The negative test keeps 512 MiB allocated while requesting wake, verifies that the observer withholds admission and checks the borrowed data before exit. The stress run then compares full weight hashes and four greedy completions every cycle. It samples all 100 returns and the 3 s and 10 s marks on cycles 1, 50 and 100.
+
+```bash
+PYTHONPATH=. CARDS=1 WIDTH=1 python3 probes/recall.py rl
+CARDS=1 WIDTH=1 python3 stress_dense.py rl 100 5
+python3 report_rl.py results/rl
+python3 report_stress.py results/rl
+```
+
+The service stack used the source in driver commit ddf0fed plus this kit, Runtime 308f7a0, HCOMM 62b7762 and vLLM-Ascend 383446d4c. Earlier measurements used previous commits. In particular the simultaneous MTP loan used cd2e7e2 and bbed9abb0, with the caller validating return before wake. Device IDs, toolkit, image and baseline controls are part of the test conditions. Never force the feature bit or ignore an ABI mismatch.
