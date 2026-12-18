@@ -4045,6 +4045,109 @@ static drvError_t devmm_snapshot_mem_restore(bool include_optional)
 }
 
 #ifdef ASCEND_EXPERIMENTAL_SVM_SLEEP
+/* One-shot policy for private VMM mappings. No pointers into application
+ * memory survive the policy call. Never discard a mandatory Runtime copy.
+ * A caller may replace or cancel the pending policy with count == 0. */
+struct devmm_discard_range {
+    uint64_t start;
+    uint64_t size;
+};
+
+static struct devmm_discard_range *g_discard_ranges;
+static uint32_t g_discard_count;
+static uint64_t g_discard_expected;
+static uint64_t g_discard_skipped;
+
+static void devmm_clear_discard_ranges(void)
+{
+    free(g_discard_ranges);
+    g_discard_ranges = NULL;
+    g_discard_count = 0;
+    g_discard_expected = 0;
+    g_discard_skipped = 0;
+}
+
+DLLEXPORT drvError_t halSnapshotSetDiscardRanges(const struct devmm_discard_range *ranges, uint32_t count);
+drvError_t halSnapshotSetDiscardRanges(const struct devmm_discard_range *ranges, uint32_t count)
+{
+    struct devmm_discard_range *copy = NULL;
+    uint64_t end = 0;
+    uint64_t total = 0;
+    uint32_t i;
+
+    if (count > 1048576U || (count != 0 && ranges == NULL)) {
+        return DRV_ERROR_INVALID_VALUE;
+    }
+    if (count != 0) {
+        copy = calloc(count, sizeof(*copy));
+        if (copy == NULL) {
+            return DRV_ERROR_OUT_OF_MEMORY;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        copy[i] = ranges[i];
+        if (copy[i].start == 0 || copy[i].start < end || copy[i].size == 0 ||
+            copy[i].size > UINT64_MAX - copy[i].start) {
+            free(copy);
+            return DRV_ERROR_INVALID_VALUE;
+        }
+        end = copy[i].start + copy[i].size;
+        total += copy[i].size;
+    }
+    devmm_occupy_pipeline();
+    if (g_pro_snapshot_state || g_snapshot_host_copy != NULL) {
+        devmm_release_pipeline();
+        free(copy);
+        return DRV_ERROR_OPER_NOT_PERMITTED;
+    }
+    devmm_clear_discard_ranges();
+    g_discard_ranges = copy;
+    g_discard_count = count;
+    g_discard_expected = total;
+    devmm_release_pipeline();
+    return DRV_ERROR_NONE;
+}
+
+static drvError_t devmm_snapshot_keep_vmm(uint64_t va, uint64_t size)
+{
+    uint64_t cursor = va;
+    uint64_t end;
+    uint32_t left = 0;
+    uint32_t right = g_discard_count;
+
+    if (size == 0 || size > UINT64_MAX - va) {
+        return DRV_ERROR_INVALID_VALUE;
+    }
+    end = va + size;
+    while (left < right) {
+        uint32_t mid = left + (right - left) / 2U;
+        const struct devmm_discard_range *r = &g_discard_ranges[mid];
+        if (r->start + r->size <= va) {
+            left = mid + 1U;
+        } else {
+            right = mid;
+        }
+    }
+    for (; left < g_discard_count && g_discard_ranges[left].start < end; left++) {
+        const struct devmm_discard_range *r = &g_discard_ranges[left];
+        uint64_t limit = r->start + r->size;
+
+        if (r->start > cursor) {
+            drvError_t ret = devmm_snapshot_mem_add(cursor, r->start - cursor, false, NULL);
+            if (ret != DRV_ERROR_NONE) {
+                return ret;
+            }
+            cursor = r->start;
+        }
+        if (limit > end) {
+            limit = end;
+        }
+        g_discard_skipped += limit - cursor;
+        cursor = limit;
+    }
+    return cursor < end ? devmm_snapshot_mem_add(cursor, end - cursor, false, NULL) : DRV_ERROR_NONE;
+}
+
 static drvError_t devmm_snapshot_vmm_map(uint64_t va, uint32_t devid, const void *data, uint64_t len);
 #endif
 
@@ -4065,6 +4168,12 @@ drvError_t drvMemProcResBackup(halProcResBackupInfo *info)
     if (ret == DRV_ERROR_NONE && include_optional) {
         ret = devmm_visit_vmm_maps(devmm_snapshot_vmm_map);
     }
+    if (ret == DRV_ERROR_NONE && g_discard_expected != g_discard_skipped) {
+        DEVMM_DRV_ERR("Discard list not covered by private VMM. (expected=%llu; covered=%llu)\n",
+                      g_discard_expected, g_discard_skipped);
+        ret = DRV_ERROR_INVALID_VALUE;
+    }
+    devmm_clear_discard_ranges();
 #endif
     if (ret == DRV_ERROR_NONE) {
         ret = devmm_snapshot_mem_backup();
@@ -6626,7 +6735,7 @@ static drvError_t devmm_snapshot_vmm_map(uint64_t va, uint32_t devid, const void
         devmm_vmm_map_flag_is_owner_no_access(map->vmm_map_flag)) {
         return DRV_ERROR_NOT_SUPPORT;
     }
-    return devmm_snapshot_mem_add(va, map->size, false, NULL);
+    return devmm_snapshot_keep_vmm(va, map->size);
 }
 #endif
 
