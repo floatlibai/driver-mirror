@@ -130,3 +130,18 @@ python3 report_stress.py results/rl
 ```
 
 The service stack used the source in driver commit ddf0fed plus this kit, Runtime 308f7a0, HCOMM 62b7762 and vLLM-Ascend 383446d4c. Earlier measurements used previous commits. In particular the simultaneous MTP loan used cd2e7e2 and bbed9abb0, with the caller validating return before wake. Device IDs, toolkit, image and baseline controls are part of the test conditions. Never force the feature bit or ignore an ABI mismatch.
+
+## Staged TP4 measurements
+
+Run `python3 summarize.py staged.csv` to compare all four arms with the latest staged worker. See [measurements.json](measurements.json) for the full summaries, including the separate full-hash run, DP, RL and MTP tests. Times with suffix ms are milliseconds. Memory deltas use MiB. The three earlier reference arms are shared with four.csv. The last arm uses the new observer, MC2 changes and a separate container with the same image. Part of this last run overlapped a dense service on other dies, so host bandwidth was shared.
+
+| Method | Mean Sleep s | Mean Wake s | Mean sum s | Max at return / 3 s / 10 s MiB | Samples within 10 MiB | Mean host copy GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Stock sleep | 10.115 | 12.621 | 22.736 | 5314 / 1500 / 1499 | 0/60 | 156.92 |
+| Worker recreation | 21.965 | 61.084 | 83.050 | 7 / 6 / 4 | 60/60 | 150.954 |
+| Cooperative | 14.742 | 14.915 | 29.657 | 4 / 2 / 3 | 60/60 | 156.95 |
+| Staged process snapshot | 14.403 | 13.862 | 28.265 | 5 / 4 / 4 | 60/60 | 161.779 |
+
+The staged worker returned with an empty device process table at all 60 samples. All 88 fixed-workload completions matched in text, IDs and token logprobs. The separate full-hash run reached 10 MiB at return. Historical host copy sizes use CaMem logs rounded to 0.01 GiB per worker plus the extra retained regions for the cooperative run, or the bytes written to shared memory by the recreation arm. Snapshot copies use HAL-reported bytes. These are logical payloads. No bus counters or production throughput measurements were taken.
+
+Observed failures include a stale graph address in small AllGather, a zero MC2 window on EP8 after wake, and a shutdown-time EngineDeadError after MPClient completion in the passing DP run. The first two have reproductions or regression coverage above. Real RAS faults and atomic rollback after a partial destructive close are unqualified. If recovery fails, keep the service unavailable and replace the entire group.
